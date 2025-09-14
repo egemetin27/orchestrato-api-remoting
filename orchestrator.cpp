@@ -26,18 +26,16 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
-#include <vector>
 
 using json = nlohmann::json;
 
-// ---------- logging -----------------------------------------------------------
 static void logf(const char *lvl, const char *fmt, ...) {
+    char buf[4096];
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "[%s] ", lvl);
-    vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n");
+    vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    fprintf(stderr, "[%s] %s\n", lvl, buf);
 }
 #define LOGI(...) logf("INFO", __VA_ARGS__)
 #define LOGE(...) logf("ERR", __VA_ARGS__)
@@ -69,7 +67,7 @@ struct Assignment {
 };
 
 static std::vector<VmConfig> VMS = {
-        {"vm-123", "./vm-123.vsock", 7000, 7101},
+        {"vm-123", "./vm-123.vsock", 7000, 7101}, {"vm", "/u/home/mege/workspace/tmp/v.sock", 1111, 1201},
         // add more VMs as needed
 };
 
@@ -83,27 +81,22 @@ static int make_unix_server(const std::string &path) {
     TRACE_FN();
     ::unlink(path.c_str());
     int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        perror("socket");
+    if (fd < 0)
         return -1;
-    }
 
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     if (path.size() >= sizeof(addr.sun_path)) {
-        LOGE("UNIX path too long: %s", path.c_str());
+        errno = ENAMETOOLONG;
         ::close(fd);
         return -1;
     }
     strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
-
     if (::bind(fd, (sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind");
         ::close(fd);
         return -1;
     }
     if (::listen(fd, 64) < 0) {
-        perror("listen");
         ::close(fd);
         return -1;
     }
@@ -116,46 +109,117 @@ static int accept_client(int server_fd) {
     return ::accept4(server_fd, nullptr, nullptr, SOCK_CLOEXEC);
 }
 
-// ---------- NVML MIG wrapper (H100 94GB tuned) -------------------------------
-class NvmlMig {
-  public:
+static void reap_children() {
+    TRACE_FN();
+    int status = 0;
+    pid_t p;
+    while ((p = ::waitpid(-1, &status, WNOHANG)) > 0) {
+        LOGI("reaped pid=%d status=%d", p, status);
+    }
+}
+
+// ---------- NVML MIG wrapper (H100 94GB tuned) --------------------------------
+struct NvmlMig {
     NvmlMig() {
         TRACE_FN();
-        auto st = nvmlInit_v2();
-        if (st != NVML_SUCCESS)
-            throw std::runtime_error(std::string("nvmlInit_v2 failed: ") + nvmlErrorString(st));
+        NVML_CHECK(nvmlInit_v2());
+        unsigned int count = 0;
+        NVML_CHECK(nvmlDeviceGetCount_v2(&count));
+        if (count == 0)
+            throw std::runtime_error("No NVIDIA devices found");
     }
     ~NvmlMig() {
         TRACE_FN();
         nvmlShutdown();
     }
 
-    // Enable MIG on a GPU (Hopper: dynamic; mode not persisted across reboot).
-    bool enableMigOnGpu(unsigned gpu_index) {
+    void enableMigOnGpu(unsigned gpuIndex) {
         TRACE_FN();
-        nvmlDevice_t dev;
-        NVML_CHECK(nvmlDeviceGetHandleByIndex_v2(gpu_index, &dev));
-
-        unsigned int cur = 0, pend = 0;
-        NVML_CHECK(nvmlDeviceGetMigMode(dev, &cur, &pend));
-        if (cur == NVML_DEVICE_MIG_ENABLE) {
-            LOGI("GPU %u: MIG already enabled", gpu_index);
-            return true;
-        }
-
-        nvmlReturn_t activationStatus = NVML_SUCCESS;
-        NVML_CHECK(nvmlDeviceSetMigMode(dev, NVML_DEVICE_MIG_ENABLE, &activationStatus));
-        if (activationStatus != NVML_SUCCESS) {
-            LOGE("GPU %u: MIG enable activation status: %s", gpu_index, nvmlErrorString(activationStatus));
-            return false;
-        }
-        LOGI("GPU %u: MIG enable requested", gpu_index);
-        return true;
+        nvmlDevice_t dev{};
+        NVML_CHECK(nvmlDeviceGetHandleByIndex_v2(gpuIndex, &dev));
+        NVML_CHECK(nvmlDeviceSetMigMode(dev, NVML_DEVICE_MIG_ENABLE, NVML_DEVICE_MIG_DISABLE));
+        LOGI("Enabled MIG on GPU %u", gpuIndex);
     }
 
-    // -------- H100 94GB Profile Catalog ----------
-    // We map by "slice count" (1/2/3/4/7) and publish labeled sizes for H100 94GB.
-    // Memory labels are NVIDIA's marketing sizes; usable GiB is slightly lower.
+    std::pair<nvmlGpuInstance_t, nvmlComputeInstance_t> createGiCi(nvmlDevice_t dev, unsigned giProfileId,
+                                                                   unsigned ciProfileId) {
+        TRACE_FN();
+        nvmlGpuInstance_t gi{};
+        nvmlComputeInstance_t ci{};
+
+        nvmlGpuInstanceProfileInfo_t giInfo{};
+        NVML_CHECK(nvmlDeviceGetGpuInstanceProfileInfo(dev, giProfileId, &giInfo));
+        NVML_CHECK(nvmlDeviceCreateGpuInstance(dev, giProfileId, &gi));
+
+        nvmlComputeInstanceProfileInfo_t ciInfo{};
+        NVML_CHECK(nvmlGpuInstanceGetComputeInstanceProfileInfo(gi, ciProfileId, NVML_COMPUTE_INSTANCE_ENGINE_PROFILE_SHARED,
+                                                                &ciInfo));
+        NVML_CHECK(nvmlGpuInstanceCreateComputeInstance(gi, ciProfileId, &ci));
+        return {gi, ci};
+    }
+
+    std::string migUuidFor(nvmlDevice_t dev, nvmlGpuInstance_t gi, nvmlComputeInstance_t ci) {
+        TRACE_FN();
+        // Resolve GI/CI pair to a MIG device UUID
+        nvmlGpuInstanceInfo_t giInfo{};
+        NVML_CHECK(nvmlGpuInstanceGetInfo(gi, &giInfo)); // ✅ struct out
+        unsigned int giId = giInfo.id;                   // use field
+
+        nvmlComputeInstanceInfo_t ciInfo{};
+        NVML_CHECK(nvmlComputeInstanceGetInfo(ci, &ciInfo)); // ✅ struct out
+        unsigned int ciId = ciInfo.id;                       // use field
+
+        char uuid[80] = {0};
+
+        // Iterate all MIG devices to find match
+        unsigned migCount = 0;
+        NVML_CHECK(nvmlDeviceGetMaxMigDeviceCount(dev, &migCount));
+        bool found = false;
+        for (unsigned i = 0; i < migCount; ++i) {
+            nvmlDevice_t migDev{};
+            if (nvmlDeviceGetMigDeviceHandleByIndex(dev, i, &migDev) != NVML_SUCCESS)
+                continue;
+            unsigned gId = 0, cId = 0;
+            if (nvmlDeviceGetGpuInstanceId(migDev, &gId) != NVML_SUCCESS)
+                continue;
+            if (nvmlDeviceGetComputeInstanceId(migDev, &cId) != NVML_SUCCESS)
+                continue;
+            if (gId == giId && cId == ciId) {
+                NVML_CHECK(nvmlDeviceGetUUID(migDev, uuid, sizeof(uuid)));
+                found = true;
+            }
+        }
+        if (!found) {
+            // Best-effort: clean up and fail
+            nvmlComputeInstanceDestroy(ci);
+            nvmlGpuInstanceDestroy(gi);
+            throw std::runtime_error("Failed to resolve MIG UUID for GI/CI");
+        }
+        return std::string(uuid);
+    }
+
+    std::string allocateMig(unsigned gpuIndex, unsigned reqGB, nvmlGpuInstance_t *outGi, nvmlComputeInstance_t *outCi) {
+        TRACE_FN();
+        nvmlDevice_t dev{};
+        NVML_CHECK(nvmlDeviceGetHandleByIndex_v2(gpuIndex, &dev));
+
+        const auto &p = chooseProfile(reqGB);
+        auto [gi, ci] = createGiCi(dev, p.giProfileId, p.ciProfileId);
+        auto uuid = migUuidFor(dev, gi, ci);
+        *outGi = gi;
+        *outCi = ci;
+        LOGI("Allocated MIG %s for request %u GB (profile %s)", uuid.c_str(), reqGB, p.name);
+        return uuid;
+    }
+
+    void destroyMig(nvmlGpuInstance_t gi, nvmlComputeInstance_t ci) {
+        TRACE_FN();
+        if (ci)
+            nvmlComputeInstanceDestroy(ci);
+        if (gi)
+            nvmlGpuInstanceDestroy(gi);
+    }
+
     struct Profile {
         unsigned slices;      // 1,2,3,4,7
         unsigned memGB_label; // 12,24,47,94 (for H100 94GB PCIe)
@@ -191,83 +255,6 @@ class NvmlMig {
         return cat[best];
     }
 
-    // Create GI+CI for requested size (in GiB label). Returns MIG UUID string.
-    // Also returns the created GI/CI handles for later teardown.
-    std::string allocateMig(unsigned gpu_index, unsigned reqGB, nvmlGpuInstance_t *outGi, nvmlComputeInstance_t *outCi) {
-        TRACE_FN();
-        nvmlDevice_t dev;
-        NVML_CHECK(nvmlDeviceGetHandleByIndex_v2(gpu_index, &dev));
-
-        const Profile &p = chooseProfile(reqGB);
-        LOGI("Allocating profile %s (slices=%u)", p.name, p.slices);
-
-        // Create GPU Instance (GI)
-        nvmlGpuInstance_t gi{};
-        NVML_CHECK(nvmlDeviceCreateGpuInstance(dev, p.giProfileId, &gi));
-
-        // Create Compute Instance (CI) matching the GI slice count
-        nvmlComputeInstance_t ci{};
-        NVML_CHECK(nvmlGpuInstanceCreateComputeInstance(gi, p.ciProfileId, &ci));
-
-        // Resolve MIG device UUID by matching GI/CI IDs.
-        // 1) Query ids of created GI/CI
-        unsigned giId = 0, ciId = 0;
-        {
-            nvmlGpuInstanceInfo_t giInfo{};
-            NVML_CHECK(nvmlGpuInstanceGetInfo(gi, &giInfo));
-            giId = giInfo.id;
-            nvmlComputeInstanceInfo_t ciInfo{};
-            NVML_CHECK(nvmlComputeInstanceGetInfo(ci, &ciInfo));
-            ciId = ciInfo.id;
-        }
-
-        // 2) Iterate MIG device handles on parent GPU and match ids
-        char uuid[80] = {0};
-        unsigned max = 0;
-        NVML_CHECK(nvmlDeviceGetMaxMigDeviceCount(dev, &max));
-        bool found = false;
-        for (unsigned i = 0; i < max && !found; i++) {
-            nvmlDevice_t migDev{};
-            if (nvmlDeviceGetMigDeviceHandleByIndex(dev, i, &migDev) != NVML_SUCCESS)
-                continue;
-            unsigned gId = 0, cId = 0;
-            if (nvmlDeviceGetGpuInstanceId(migDev, &gId) != NVML_SUCCESS)
-                continue;
-            if (nvmlDeviceGetComputeInstanceId(migDev, &cId) != NVML_SUCCESS)
-                continue;
-            if (gId == giId && cId == ciId) {
-                NVML_CHECK(nvmlDeviceGetUUID(migDev, uuid, sizeof(uuid)));
-                found = true;
-            }
-        }
-        if (!found) {
-            // Best-effort: clean up and fail
-            nvmlComputeInstanceDestroy(ci);
-            nvmlGpuInstanceDestroy(gi);
-            throw std::runtime_error("failed to map GI/CI to MIG UUID");
-        }
-
-        if (outGi)
-            *outGi = gi;
-        if (outCi)
-            *outCi = ci;
-        LOGI("Allocated %s => MIG UUID %s", p.name, uuid);
-        return std::string(uuid);
-    }
-
-    void destroyMig(nvmlGpuInstance_t gi, nvmlComputeInstance_t ci) {
-        TRACE_FN();
-        nvmlReturn_t st = nvmlComputeInstanceDestroy(ci);
-        if (st == NVML_ERROR_IN_USE) {
-            LOGE("CI in use; retry later");
-            return;
-        }
-        NVML_CHECK(st);
-        st = nvmlGpuInstanceDestroy(gi);
-        if (st != NVML_SUCCESS && st != NVML_ERROR_IN_USE)
-            NVML_CHECK(st);
-    }
-
   private:
     static void NVML_CHECK(nvmlReturn_t st) {
         TRACE_FN();
@@ -287,6 +274,8 @@ static ProcHandle spawn_cuda_server(const VmConfig &vm, uint32_t data_port, cons
     std::string argUds = "--uds=" + udsPath;
     argv.push_back(exe.data());
     argv.push_back((char *)argUds.c_str());
+    std::string argMig = std::string("--migID=") + mig_uuid;
+    argv.push_back((char *)argMig.c_str());
     argv.push_back(nullptr);
 
     // Inject CUDA_VISIBLE_DEVICES=MIG-<UUID> to pin the server to the slice
@@ -307,11 +296,21 @@ static ProcHandle spawn_cuda_server(const VmConfig &vm, uint32_t data_port, cons
         LOGE("posix_spawn cuda_server failed: %s", strerror(rc));
         return {};
     }
+
     LOGI("spawned cuda_server pid=%d MIG=%s uds=%s", pid, mig_uuid.c_str(), udsPath.c_str());
     return {.pid = pid};
 }
 
-static void reap_children() {
+static void kill_if_alive(ProcHandle &p) {
+    TRACE_FN();
+    if (p.pid > 0) {
+        kill(p.pid, SIGTERM);
+        p.pid = -1;
+    }
+    reap_children();
+}
+
+static void reap_children_async() {
     TRACE_FN();
     int status = 0;
     pid_t p;
@@ -324,16 +323,17 @@ static void reap_children() {
 struct VmState {
     VmConfig cfg;
     std::mutex mu;
-    uint32_t next_data_port = 0;
+    uint32_t next_data_port = 0;                     // unused with fixed pool 1111..1117
     std::unordered_map<int, Assignment> assignments; // key: control connection fd
     std::unordered_map<int, std::pair<nvmlGpuInstance_t, nvmlComputeInstance_t>> mig_handles;
+    std::vector<uint32_t> free_ports;
 };
 
 static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
     TRACE_FN();
     FILE *fp = fdopen(cfd, "r+");
     if (!fp) {
-        ::close(cfd);
+        close(cfd);
         return;
     }
 
@@ -355,7 +355,15 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
                 uint32_t data_port;
                 {
                     std::scoped_lock lk(vm.mu);
-                    data_port = vm.next_data_port++;
+                    if (vm.free_ports.empty()) {
+                        json resp = {{"status", "error"}, {"reason", "no_free_ports"}};
+                        std::string s = resp.dump() + "\n";
+                        fwrite(s.data(), 1, s.size(), fp);
+                        fflush(fp);
+                        continue;
+                    }
+                    data_port = vm.free_ports.front();
+                    vm.free_ports.erase(vm.free_ports.begin());
                 }
 
                 auto server = spawn_cuda_server(vm.cfg, data_port, mig_uuid);
@@ -379,8 +387,12 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
                     reap_children();
                     auto mh = vm.mig_handles[conn_id];
                     mig.destroyMig(mh.first, mh.second);
+                    uint32_t freed_port = it->second.data_port;
                     vm.assignments.erase(it);
                     vm.mig_handles.erase(conn_id);
+                    // return port to pool and unlink its UDS
+                    vm.free_ports.push_back(freed_port);
+                    ::unlink(uds_for(vm.cfg, freed_port).c_str());
                 }
                 json resp = {{"status", "ok"}};
                 std::string s = resp.dump() + "\n";
@@ -402,16 +414,31 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
                     std::scoped_lock lk(vm.mu);
                     auto mh = vm.mig_handles[conn_id];
                     mig.destroyMig(mh.first, mh.second);
+                    uint32_t old_port = 0;
+                    if (vm.assignments.count(conn_id))
+                        old_port = vm.assignments[conn_id].data_port;
                     vm.assignments.erase(conn_id);
                     vm.mig_handles.erase(conn_id);
+                    if (old_port) {
+                        vm.free_ports.push_back(old_port);
+                        ::unlink(uds_for(vm.cfg, old_port).c_str());
+                    }
                 }
 
-                // allocate new MIG and server
+                // allocate new MIG
                 std::string mig_uuid = mig.allocateMig(/*gpu*/ 0, sizeGB, &gi, &ci);
                 uint32_t data_port;
                 {
                     std::scoped_lock lk(vm.mu);
-                    data_port = vm.next_data_port++;
+                    if (vm.free_ports.empty()) {
+                        json resp = {{"status", "error"}, {"reason", "no_free_ports"}};
+                        std::string s = resp.dump() + "\n";
+                        fwrite(s.data(), 1, s.size(), fp);
+                        fflush(fp);
+                        continue;
+                    }
+                    data_port = vm.free_ports.front();
+                    vm.free_ports.erase(vm.free_ports.begin());
                 }
                 auto server = spawn_cuda_server(vm.cfg, data_port, mig_uuid);
                 {
@@ -419,14 +446,8 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
                     vm.assignments[conn_id] = Assignment{mig_uuid, data_port, server};
                     vm.mig_handles[conn_id] = {gi, ci};
                 }
-
                 json resp = {{"status", "ok"}, {"mig_uuid", mig_uuid}, {"data_port", data_port}};
                 std::string s = resp.dump() + "\n";
-                fwrite(s.data(), 1, s.size(), fp);
-                fflush(fp);
-
-            } else if (op == "ping") {
-                std::string s = std::string("{\"status\":\"ok\"}\n");
                 fwrite(s.data(), 1, s.size(), fp);
                 fflush(fp);
 
@@ -453,13 +474,21 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
         }
     }
 
-    // connection closed: cleanup
+    // on disconnect: best-effort cleanup (like release)
     {
         std::scoped_lock lk(vm.mu);
         auto it = vm.assignments.find(conn_id);
         if (it != vm.assignments.end()) {
             if (it->second.server.pid > 0)
                 kill(it->second.server.pid, SIGTERM);
+            uint32_t freed_port = 0;
+            if (it != vm.assignments.end())
+                freed_port = it->second.data_port;
+            vm.assignments.erase(it);
+            if (freed_port) {
+                vm.free_ports.push_back(freed_port);
+                ::unlink(uds_for(vm.cfg, freed_port).c_str());
+            }
         }
         reap_children();
         auto it2 = vm.mig_handles.find(conn_id);
@@ -470,9 +499,7 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
             }
             vm.mig_handles.erase(it2);
         }
-        vm.assignments.erase(conn_id);
     }
-
     if (line)
         free(line);
     fclose(fp);
@@ -480,7 +507,14 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
 
 static void control_listener_thread(VmState &vm, NvmlMig &mig) {
     TRACE_FN();
-    vm.next_data_port = vm.cfg.data_port_base;
+    vm.next_data_port = vm.cfg.data_port_base; // deprecated
+    // initialize fixed port pool 1111..1117
+    {
+        std::scoped_lock lk(vm.mu);
+        vm.free_ports.clear();
+        for (uint32_t p = 1111; p <= 1117; ++p)
+            vm.free_ports.push_back(p);
+    }
     const std::string ctl_path = uds_for(vm.cfg, vm.cfg.control_port);
     int sfd = make_unix_server(ctl_path);
     if (sfd < 0) {
