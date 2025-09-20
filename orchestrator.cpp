@@ -8,6 +8,7 @@
 
 #include "json.hpp"
 #include <arpa/inet.h>
+#include <cstdint>
 #include <errno.h>
 #include <fcntl.h>
 #include <memory>
@@ -26,6 +27,9 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+
+#define PATH_BASE_CUDA_SHM "/dev/shm/shared_mem_"
+#define PATH_BASE_CUDA_PIN "/dev/shm/cuda_pin_"
 
 using json = nlohmann::json;
 
@@ -51,9 +55,9 @@ static bool g_trace = false;
 // ---------- config ------------------------------------------------------------
 struct VmConfig {
     std::string vm_id;         // e.g., "vm-123"
-    std::string uds_path_base; // e.g., "/run/mege-fc/vm-123.vsock"
-    uint32_t control_port = 7000;
-    uint32_t data_port_base = 7101;
+    std::string uds_path_base; // e.g., "/u/home/mege/workspace/tmp/v.sock"
+    uint32_t control_port = 1110;
+    uint32_t data_port_base = 1200;
 };
 
 struct ProcHandle {
@@ -67,16 +71,61 @@ struct Assignment {
 };
 
 static std::vector<VmConfig> VMS = {
-        {"vm-123", "./vm-123.vsock", 7000, 7101}, {"vm", "/u/home/mege/workspace/tmp/v.sock", 1111, 1201},
+        {"vm", "/u/home/mege/workspace/tmp/v.sock", 1110, 1200},
         // add more VMs as needed
 };
 
-// ---------- Firecracker UDS helpers ------------------------------------------
+// ---------- Firecracker UDS SHM CUDA_PIN Helpers ------------------------------------------
 static inline std::string uds_for(const VmConfig &vm, uint32_t port) {
     TRACE_FN();
     return vm.uds_path_base + "_" + std::to_string(port);
 }
 
+static inline std::string shm_for(const VmConfig &vm, uint32_t identifier) {
+    TRACE_FN();
+    return PATH_BASE_CUDA_SHM + std::to_string(identifier);
+}
+
+static inline std::string pin_for(const VmConfig &vm, uint32_t identifier) {
+    TRACE_FN();
+    return PATH_BASE_CUDA_PIN + std::to_string(identifier);
+}
+
+static void createShmFiles() {
+    TRACE_FN();
+    for (uint32_t i = 1; i <= 7; ++i) {
+        // delete old ones if they exist
+        std::string old_path = PATH_BASE_CUDA_SHM + std::to_string(i);
+        ::unlink(old_path.c_str());
+        // truncate -s 10M /dev/shm/shared_mem1
+        // chmod 600 /dev/shm/shared_mem1
+        std::string path = PATH_BASE_CUDA_SHM + std::to_string(i);
+        int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0600);
+        if (fd >= 0) {
+            ::ftruncate(fd, 10 * 1024 * 1024); // 10 MiB
+            ::close(fd);
+        }
+    }
+}
+
+static void createPinFiles() {
+    TRACE_FN();
+    for (uint32_t i = 1; i <= 7; ++i) {
+        // delete old ones if they exist
+        std::string old_path = PATH_BASE_CUDA_PIN + std::to_string(i);
+        ::unlink(old_path.c_str());
+        // truncate -s 50M /dev/shm/cuda_pin1
+        // chmod 666 /dev/shm/cuda_pin1
+        std::string path = PATH_BASE_CUDA_PIN + std::to_string(i);
+        int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0666);
+        if (fd >= 0) {
+            ::ftruncate(fd, 50 * 1024 * 1024); // 50 MiB
+            ::close(fd);
+        }
+    }
+}
+
+// ---------- UNIX socket server ------------------------------------------------
 static int make_unix_server(const std::string &path) {
     TRACE_FN();
     ::unlink(path.c_str());
@@ -149,12 +198,12 @@ struct NvmlMig {
 
         nvmlGpuInstanceProfileInfo_t giInfo{};
         NVML_CHECK(nvmlDeviceGetGpuInstanceProfileInfo(dev, giProfileId, &giInfo));
-        NVML_CHECK(nvmlDeviceCreateGpuInstance(dev, giProfileId, &gi));
+        NVML_CHECK(nvmlDeviceCreateGpuInstance(dev, giInfo.id, &gi));
 
         nvmlComputeInstanceProfileInfo_t ciInfo{};
         NVML_CHECK(nvmlGpuInstanceGetComputeInstanceProfileInfo(gi, ciProfileId, NVML_COMPUTE_INSTANCE_ENGINE_PROFILE_SHARED,
                                                                 &ciInfo));
-        NVML_CHECK(nvmlGpuInstanceCreateComputeInstance(gi, ciProfileId, &ci));
+        NVML_CHECK(nvmlGpuInstanceCreateComputeInstance(gi, ciInfo.id, &ci));
         return {gi, ci};
     }
 
@@ -169,7 +218,7 @@ struct NvmlMig {
         NVML_CHECK(nvmlComputeInstanceGetInfo(ci, &ciInfo)); // ✅ struct out
         unsigned int ciId = ciInfo.id;                       // use field
 
-        char uuid[80] = {0};
+        char uuid[120] = {0};
 
         // Iterate all MIG devices to find match
         unsigned migCount = 0;
@@ -199,17 +248,30 @@ struct NvmlMig {
     }
 
     std::string allocateMig(unsigned gpuIndex, unsigned reqGB, nvmlGpuInstance_t *outGi, nvmlComputeInstance_t *outCi) {
-        TRACE_FN();
-        nvmlDevice_t dev{};
-        NVML_CHECK(nvmlDeviceGetHandleByIndex_v2(gpuIndex, &dev));
+        try {
+            TRACE_FN();
+            nvmlDevice_t dev{};
+            NVML_CHECK(nvmlDeviceGetHandleByIndex_v2(gpuIndex, &dev));
 
-        const auto &p = chooseProfile(reqGB);
-        auto [gi, ci] = createGiCi(dev, p.giProfileId, p.ciProfileId);
-        auto uuid = migUuidFor(dev, gi, ci);
-        *outGi = gi;
-        *outCi = ci;
-        LOGI("Allocated MIG %s for request %u GB (profile %s)", uuid.c_str(), reqGB, p.name);
-        return uuid;
+            const auto &p = chooseProfile(reqGB);
+            auto [gi, ci] = createGiCi(dev, p.giProfileId, p.ciProfileId);
+            auto uuid = migUuidFor(dev, gi, ci);
+            *outGi = gi;
+            *outCi = ci;
+            LOGI("Allocated MIG %s for request %u GB (profile %s)", uuid.c_str(), reqGB, p.name);
+            return uuid;
+        } catch (const std::exception &e) {
+            // release on error
+            if (outGi && *outGi) {
+                nvmlGpuInstanceDestroy(*outGi);
+                LOGE("Destroyed GI on error");
+            }
+            if (outCi && *outCi) {
+                nvmlComputeInstanceDestroy(*outCi);
+                LOGE("Destroyed CI on error");
+            }
+            throw;
+        }
     }
 
     void destroyMig(nvmlGpuInstance_t gi, nvmlComputeInstance_t ci) {
@@ -223,8 +285,8 @@ struct NvmlMig {
     struct Profile {
         unsigned slices;      // 1,2,3,4,7
         unsigned memGB_label; // 12,24,47,94 (for H100 94GB PCIe)
-        unsigned giProfileId; // NVML_GPU_INSTANCE_PROFILE_*_SLICE
-        unsigned ciProfileId; // NVML_COMPUTE_INSTANCE_PROFILE_*_SLICE
+        int giProfileId;      // NVML_GPU_INSTANCE_PROFILE_*_SLICE
+        int ciProfileId;      // NVML_COMPUTE_INSTANCE_PROFILE_*_SLICE
         const char *name;     // "1g.12gb", etc.
     };
 
@@ -252,12 +314,12 @@ struct NvmlMig {
                 break;
             }
         }
+        LOGD("Chose profile %s for request %u GB", cat[best].name, reqGB);
         return cat[best];
     }
 
   private:
     static void NVML_CHECK(nvmlReturn_t st) {
-        TRACE_FN();
         if (st != NVML_SUCCESS) {
             throw std::runtime_error(std::string("NVML error: ") + nvmlErrorString(st));
         }
@@ -267,15 +329,27 @@ struct NvmlMig {
 // ---------- process launch (cuda_server) -------------------------------------
 static ProcHandle spawn_cuda_server(const VmConfig &vm, uint32_t data_port, const std::string &mig_uuid) {
     TRACE_FN();
+
+    createShmFiles();
+    createPinFiles();
+
+    uint32_t serverIdentifier = data_port % 10;
     std::string udsPath = uds_for(vm, data_port);
+    std::string shmPath = shm_for(vm, serverIdentifier);
+    std::string pinPath = pin_for(vm, serverIdentifier);
+
+    std::string exe = "./cuda_server";
+    std::string argUds = std::string("--uds=") + udsPath;
+    std::string argShm = std::string("--shm=") + shmPath;
+    std::string argPin = std::string("--pin=") + pinPath;
+    std::string argMig = std::string("--migID=") + mig_uuid;
 
     std::vector<char *> argv;
-    std::string exe = "./cuda_server";
-    std::string argUds = "--uds=" + udsPath;
-    argv.push_back(exe.data());
-    argv.push_back((char *)argUds.c_str());
-    std::string argMig = std::string("--migID=") + mig_uuid;
-    argv.push_back((char *)argMig.c_str());
+    argv.push_back(const_cast<char *>(exe.c_str()));
+    argv.push_back(const_cast<char *>(argUds.c_str()));
+    argv.push_back(const_cast<char *>(argShm.c_str()));
+    argv.push_back(const_cast<char *>(argPin.c_str()));
+    argv.push_back(const_cast<char *>(argMig.c_str()));
     argv.push_back(nullptr);
 
     // Inject CUDA_VISIBLE_DEVICES=MIG-<UUID> to pin the server to the slice
@@ -297,7 +371,8 @@ static ProcHandle spawn_cuda_server(const VmConfig &vm, uint32_t data_port, cons
         return {};
     }
 
-    LOGI("spawned cuda_server pid=%d MIG=%s uds=%s", pid, mig_uuid.c_str(), udsPath.c_str());
+    LOGI("spawned cuda_server pid=%d MIG=%s uds=%s shm=%s pin=%s", pid, mig_uuid.c_str(), udsPath.c_str(), shmPath.c_str(),
+         pinPath.c_str());
     return {.pid = pid};
 }
 
@@ -329,6 +404,31 @@ struct VmState {
     std::vector<uint32_t> free_ports;
 };
 
+static unsigned normalize_req_gb(const json &req) {
+    // Accept either "size_gb" (number) or a "profile" string like "1g.12gb"
+    if (req.contains("profile")) {
+        std::string p = req["profile"].get<std::string>();
+        if (p.rfind("1g", 0) == 0)
+            return 12;
+        else if (p.rfind("2g", 0) == 0)
+            return 24;
+        else if (p.rfind("3g", 0) == 0)
+            return 47;
+        else if (p.rfind("4g", 0) == 0)
+            return 47;
+        else if (p.rfind("7g", 0) == 0)
+            return 94;
+    }
+    // numeric path: accept bytes / MiB / GiB heuristically
+    unsigned long long v = req.value("size_gb", 12ull); // get as 64-bit
+    if (v > 1024ull * 1024ull) {                        // looks like bytes
+        v = (v + (1ull << 30) - 1) >> 30;               // -> GiB (ceil)
+    } else if (v > 1024ull) {                           // looks like MiB
+        v = (v + 1023ull) / 1024ull;                    // -> GiB (ceil)
+    }
+    return static_cast<unsigned>(v);
+}
+
 static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
     TRACE_FN();
     FILE *fp = fdopen(cfd, "r+");
@@ -349,7 +449,7 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
             json req = json::parse(line);
             const std::string op = req.value("op", "");
             if (op == "alloc") {
-                unsigned sizeGB = req.value("size_gb", 12u);
+                unsigned sizeGB = normalize_req_gb(req);
                 std::string mig_uuid = mig.allocateMig(/*gpu*/ 0, sizeGB, &gi, &ci);
 
                 uint32_t data_port;
