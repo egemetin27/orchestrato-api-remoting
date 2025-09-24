@@ -9,9 +9,9 @@ LDLIBS := /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1 -lpthread
 
 .PHONY: all clean
 
-all: orch
+all: orchestrator
 
-orch: orchestrator.cpp
+orchestrator: orchestrator.cpp
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
 
 run: 
@@ -20,8 +20,12 @@ run:
 trace: 
 	./orchestrator --trace
 
-cleanRun: orch
+cleanRun: orchestrator
 	./orchestrator
 
 clean:
 	rm -f orchestrator
+
+debugnvml: debugnvml.cpp
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $< -o $@ $(LDLIBS)
+	./debugnvml

@@ -8,6 +8,7 @@
 
 #include "json.hpp"
 #include <arpa/inet.h>
+#include <chrono>
 #include <cstdint>
 #include <errno.h>
 #include <fcntl.h>
@@ -30,6 +31,7 @@
 
 #define PATH_BASE_CUDA_SHM "/dev/shm/shared_mem_"
 #define PATH_BASE_CUDA_PIN "/dev/shm/cuda_pin_"
+#define GPU_INDEX 0 // which physical GPU to use for MIG slices
 
 using json = nlohmann::json;
 
@@ -45,6 +47,8 @@ static void logf(const char *lvl, const char *fmt, ...) {
 #define LOGE(...) logf("ERR", __VA_ARGS__)
 // trace logging (opt-in via --trace)
 static bool g_trace = false;
+// skip file creation (opt-in via --no-createFiles)
+static bool g_no_create_files = false;
 #define LOGD(...)                                                                                                           \
     do {                                                                                                                    \
         if (g_trace)                                                                                                        \
@@ -71,23 +75,42 @@ struct Assignment {
 };
 
 static std::vector<VmConfig> VMS = {
-        {"vm", "/u/home/mege/workspace/tmp/v.sock", 1110, 1200},
-        // add more VMs as needed
+        {"vm1", "/u/home/mege/workspace/tmp/v1.sock", 1110, 1111}, {"vm2", "/u/home/mege/workspace/tmp/v2.sock", 1110, 1111},
+        {"vm3", "/u/home/mege/workspace/tmp/v3.sock", 1110, 1111}, {"vm4", "/u/home/mege/workspace/tmp/v4.sock", 1110, 1111},
+        {"vm5", "/u/home/mege/workspace/tmp/v5.sock", 1110, 1111}, {"vm6", "/u/home/mege/workspace/tmp/v6.sock", 1110, 1111},
+        {"vm7", "/u/home/mege/workspace/tmp/v7.sock", 1110, 1111},
+        // Each VM has: one control socket and one data socket
+        // vm1: control=v1.sock_1110, data=v1.sock_1111
+        // vm2: control=v2.sock_1110, data=v2.sock_1111
+        // etc. (port numbers can be the same since socket paths are different)
 };
 
 // ---------- Firecracker UDS SHM CUDA_PIN Helpers ------------------------------------------
 static inline std::string uds_for(const VmConfig &vm, uint32_t port) {
-    TRACE_FN();
     return vm.uds_path_base + "_" + std::to_string(port);
 }
 
-static inline std::string shm_for(const VmConfig &vm, uint32_t identifier) {
-    TRACE_FN();
+static inline std::string shm_for(const VmConfig &vm) {
+    // parse vm.uds_path_base to get the number of the vm, e.g. v1.sock -> 1
+    size_t pos1 = vm.uds_path_base.rfind('v');
+    size_t pos2 = vm.uds_path_base.rfind('.');
+    if (pos1 == std::string::npos || pos2 == std::string::npos || pos2 <= pos1 + 1) {
+        throw std::runtime_error("Invalid uds_path_base format: " + vm.uds_path_base);
+    }
+    std::string id_str = vm.uds_path_base.substr(pos1 + 1, pos2 - pos1 - 1);
+    int identifier = std::stoi(id_str);
     return PATH_BASE_CUDA_SHM + std::to_string(identifier);
 }
 
-static inline std::string pin_for(const VmConfig &vm, uint32_t identifier) {
-    TRACE_FN();
+static inline std::string pin_for(const VmConfig &vm) {
+    // parse vm.uds_path_base to get the number of the vm, e.g. v1.sock -> 1
+    size_t pos1 = vm.uds_path_base.rfind('v');
+    size_t pos2 = vm.uds_path_base.rfind('.');
+    if (pos1 == std::string::npos || pos2 == std::string::npos || pos2 <= pos1 + 1) {
+        throw std::runtime_error("Invalid uds_path_base format: " + vm.uds_path_base);
+    }
+    std::string id_str = vm.uds_path_base.substr(pos1 + 1, pos2 - pos1 - 1);
+    int identifier = std::stoi(id_str);
     return PATH_BASE_CUDA_PIN + std::to_string(identifier);
 }
 
@@ -330,15 +353,12 @@ struct NvmlMig {
 static ProcHandle spawn_cuda_server(const VmConfig &vm, uint32_t data_port, const std::string &mig_uuid) {
     TRACE_FN();
 
-    createShmFiles();
-    createPinFiles();
-
-    uint32_t serverIdentifier = data_port % 10;
     std::string udsPath = uds_for(vm, data_port);
-    std::string shmPath = shm_for(vm, serverIdentifier);
-    std::string pinPath = pin_for(vm, serverIdentifier);
+    std::string shmPath = shm_for(vm);
+    std::string pinPath = pin_for(vm);
 
     std::string exe = "./cuda_server";
+    std::string argDebug = "--debug"; // (optional)
     std::string argUds = std::string("--uds=") + udsPath;
     std::string argShm = std::string("--shm=") + shmPath;
     std::string argPin = std::string("--pin=") + pinPath;
@@ -346,23 +366,40 @@ static ProcHandle spawn_cuda_server(const VmConfig &vm, uint32_t data_port, cons
 
     std::vector<char *> argv;
     argv.push_back(const_cast<char *>(exe.c_str()));
+    argv.push_back(const_cast<char *>(argDebug.c_str()));
     argv.push_back(const_cast<char *>(argUds.c_str()));
     argv.push_back(const_cast<char *>(argShm.c_str()));
     argv.push_back(const_cast<char *>(argPin.c_str()));
     argv.push_back(const_cast<char *>(argMig.c_str()));
     argv.push_back(nullptr);
 
-    // Inject CUDA_VISIBLE_DEVICES=MIG-<UUID> to pin the server to the slice
+    // Inherit parent environment and inject CUDA_VISIBLE_DEVICES=MIG-<UUID>
     std::vector<std::string> envKVs;
+
+    // Copy all parent environment variables except CUDA_VISIBLE_DEVICES
+    extern char **environ;
+    for (char **env = environ; *env != nullptr; ++env) {
+        std::string envVar(*env);
+        if (envVar.find("CUDA_VISIBLE_DEVICES=") != 0) {
+            envKVs.emplace_back(envVar);
+        }
+    }
+
+    // Add our specific CUDA_VISIBLE_DEVICES
     envKVs.emplace_back("CUDA_VISIBLE_DEVICES=" + mig_uuid);
-    // (add other needed envs here)
+
     std::vector<char *> envp;
     for (auto &s : envKVs)
-        envp.push_back(s.data());
+        envp.push_back(const_cast<char *>(s.c_str()));
     envp.push_back(nullptr);
 
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
+
+    // Redirect stderr to a log file for debugging (optional)
+    std::string logPath = "/tmp/cuda_server_" + std::to_string(data_port) + ".log";
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
     pid_t pid = -1;
     int rc = posix_spawnp(&pid, exe.c_str(), &fa, /*attr*/ nullptr, argv.data(), envp.data());
     posix_spawn_file_actions_destroy(&fa);
@@ -371,8 +408,21 @@ static ProcHandle spawn_cuda_server(const VmConfig &vm, uint32_t data_port, cons
         return {};
     }
 
-    LOGI("spawned cuda_server pid=%d MIG=%s uds=%s shm=%s pin=%s", pid, mig_uuid.c_str(), udsPath.c_str(), shmPath.c_str(),
-         pinPath.c_str());
+    // Give the process a moment to start, then check if it's still alive
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    int status;
+    pid_t result = waitpid(pid, &status, WNOHANG);
+    if (result == pid) {
+        // Process already exited
+        LOGE("cuda_server pid=%d exited immediately with status=%d, check %s", pid, status, logPath.c_str());
+        return {};
+    } else if (result == -1) {
+        LOGE("waitpid failed for cuda_server pid=%d: %s", pid, strerror(errno));
+        return {};
+    }
+
+    LOGI("spawned cuda_server pid=%d MIG=%s uds=%s shm=%s pin=%s (stderr: %s)", pid, mig_uuid.c_str(), udsPath.c_str(),
+         shmPath.c_str(), pinPath.c_str(), logPath.c_str());
     return {.pid = pid};
 }
 
@@ -398,10 +448,9 @@ static void reap_children_async() {
 struct VmState {
     VmConfig cfg;
     std::mutex mu;
-    uint32_t next_data_port = 0;                     // unused with fixed pool 1111..1117
     std::unordered_map<int, Assignment> assignments; // key: control connection fd
     std::unordered_map<int, std::pair<nvmlGpuInstance_t, nvmlComputeInstance_t>> mig_handles;
-    std::vector<uint32_t> free_ports;
+    bool data_port_in_use = false; // single data port per VM
 };
 
 static unsigned normalize_req_gb(const json &req) {
@@ -450,23 +499,40 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
             const std::string op = req.value("op", "");
             if (op == "alloc") {
                 unsigned sizeGB = normalize_req_gb(req);
-                std::string mig_uuid = mig.allocateMig(/*gpu*/ 0, sizeGB, &gi, &ci);
 
                 uint32_t data_port;
                 {
                     std::scoped_lock lk(vm.mu);
-                    if (vm.free_ports.empty()) {
-                        json resp = {{"status", "error"}, {"reason", "no_free_ports"}};
+                    if (vm.data_port_in_use) {
+                        json resp = {{"status", "error"}, {"reason", "data_port_busy"}};
                         std::string s = resp.dump() + "\n";
                         fwrite(s.data(), 1, s.size(), fp);
                         fflush(fp);
                         continue;
                     }
-                    data_port = vm.free_ports.front();
-                    vm.free_ports.erase(vm.free_ports.begin());
+                    data_port = vm.cfg.data_port_base; // Use the single data port
+                    vm.data_port_in_use = true;
                 }
 
+                std::string mig_uuid = mig.allocateMig(/*gpu*/ GPU_INDEX, sizeGB, &gi, &ci);
                 auto server = spawn_cuda_server(vm.cfg, data_port, mig_uuid);
+                if (server.pid <= 0) {
+                    // cuda_server failed to spawn, mark port as free
+                    {
+                        std::scoped_lock lk(vm.mu);
+                        vm.data_port_in_use = false;
+                    }
+                    // Clean up the MIG allocation
+                    mig.destroyMig(gi, ci);
+
+                    json resp = {{"status", "error"}, {"reason", "failed_to_spawn_cuda_server"}};
+                    std::string s = resp.dump() + "\n";
+                    if (fwrite(s.data(), 1, s.size(), fp) != s.size() || fflush(fp) != 0) {
+                        LOGE("Failed to write error response: %s", strerror(errno));
+                    }
+                    continue;
+                }
+
                 {
                     std::scoped_lock lk(vm.mu);
                     vm.assignments[conn_id] = Assignment{mig_uuid, data_port, server};
@@ -475,8 +541,9 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
 
                 json resp = {{"status", "ok"}, {"mig_uuid", mig_uuid}, {"data_port", data_port}};
                 std::string s = resp.dump() + "\n";
-                fwrite(s.data(), 1, s.size(), fp);
-                fflush(fp);
+                if (fwrite(s.data(), 1, s.size(), fp) != s.size() || fflush(fp) != 0) {
+                    LOGE("Failed to write success response: %s", strerror(errno));
+                }
 
             } else if (op == "release") {
                 std::scoped_lock lk(vm.mu);
@@ -490,14 +557,15 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
                     uint32_t freed_port = it->second.data_port;
                     vm.assignments.erase(it);
                     vm.mig_handles.erase(conn_id);
-                    // return port to pool and unlink its UDS
-                    vm.free_ports.push_back(freed_port);
+                    // mark port as free and unlink its UDS
+                    vm.data_port_in_use = false;
                     ::unlink(uds_for(vm.cfg, freed_port).c_str());
                 }
                 json resp = {{"status", "ok"}};
                 std::string s = resp.dump() + "\n";
-                fwrite(s.data(), 1, s.size(), fp);
-                fflush(fp);
+                if (fwrite(s.data(), 1, s.size(), fp) != s.size() || fflush(fp) != 0) {
+                    LOGE("Failed to write release response: %s", strerror(errno));
+                }
 
             } else if (op == "resize") {
                 unsigned sizeGB = req.value("size_gb", 24u);
@@ -520,25 +588,18 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
                     vm.assignments.erase(conn_id);
                     vm.mig_handles.erase(conn_id);
                     if (old_port) {
-                        vm.free_ports.push_back(old_port);
+                        // port becomes free (but we'll reuse the same port)
+                        vm.data_port_in_use = false;
                         ::unlink(uds_for(vm.cfg, old_port).c_str());
                     }
                 }
 
                 // allocate new MIG
-                std::string mig_uuid = mig.allocateMig(/*gpu*/ 0, sizeGB, &gi, &ci);
-                uint32_t data_port;
+                std::string mig_uuid = mig.allocateMig(/*gpu*/ GPU_INDEX, sizeGB, &gi, &ci);
+                uint32_t data_port = vm.cfg.data_port_base; // Reuse the same data port
                 {
                     std::scoped_lock lk(vm.mu);
-                    if (vm.free_ports.empty()) {
-                        json resp = {{"status", "error"}, {"reason", "no_free_ports"}};
-                        std::string s = resp.dump() + "\n";
-                        fwrite(s.data(), 1, s.size(), fp);
-                        fflush(fp);
-                        continue;
-                    }
-                    data_port = vm.free_ports.front();
-                    vm.free_ports.erase(vm.free_ports.begin());
+                    vm.data_port_in_use = true;
                 }
                 auto server = spawn_cuda_server(vm.cfg, data_port, mig_uuid);
                 {
@@ -586,7 +647,7 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
                 freed_port = it->second.data_port;
             vm.assignments.erase(it);
             if (freed_port) {
-                vm.free_ports.push_back(freed_port);
+                vm.data_port_in_use = false; // mark port as free
                 ::unlink(uds_for(vm.cfg, freed_port).c_str());
             }
         }
@@ -607,21 +668,16 @@ static void handle_vm_client(int cfd, VmState &vm, NvmlMig &mig) {
 
 static void control_listener_thread(VmState &vm, NvmlMig &mig) {
     TRACE_FN();
-    vm.next_data_port = vm.cfg.data_port_base; // deprecated
-    // initialize fixed port pool 1111..1117
-    {
-        std::scoped_lock lk(vm.mu);
-        vm.free_ports.clear();
-        for (uint32_t p = 1111; p <= 1117; ++p)
-            vm.free_ports.push_back(p);
-    }
+    // Each VM has one data port: data_port_base (e.g., 1111)
+    // No port pool needed - just track if the single port is in use
+
     const std::string ctl_path = uds_for(vm.cfg, vm.cfg.control_port);
     int sfd = make_unix_server(ctl_path);
     if (sfd < 0) {
         LOGE("failed to bind control socket %s", ctl_path.c_str());
         return;
     }
-    LOGI("[%s] control listening on %s", vm.cfg.vm_id.c_str(), ctl_path.c_str());
+    LOGI("[%s] control listening on %s (data port: %u)", vm.cfg.vm_id.c_str(), ctl_path.c_str(), vm.cfg.data_port_base);
 
     while (true) {
         int cfd = accept_client(sfd);
@@ -638,19 +694,30 @@ static void control_listener_thread(VmState &vm, NvmlMig &mig) {
 // ---------- main --------------------------------------------------------------
 int main(int argc, char **argv) {
     TRACE_FN();
-    // enable trace via --trace flag
+    // parse command line flags
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--trace") == 0) {
             g_trace = true;
             LOGI("trace logging enabled");
+        } else if (strcmp(argv[i], "--no-createFiles") == 0) {
+            g_no_create_files = true;
         }
     }
     signal(SIGCHLD, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN); // Ignore broken pipe signals
 
     try {
         NvmlMig mig;
         // Hopper: enable MIG dynamically (needs privileges). Re-run on each start.
         // mig.enableMigOnGpu(/*gpu_index*/ 0);
+
+        // Create shared memory and pinned memory files unless --no-createFiles is specified
+        if (!g_no_create_files) {
+            createShmFiles();
+            createPinFiles();
+        } else {
+            LOGI("skipping SHM/PIN file creation");
+        }
 
         // Start one control listener per VM
         std::vector<std::unique_ptr<VmState>> states;
